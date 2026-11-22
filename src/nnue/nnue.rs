@@ -9,24 +9,93 @@ use crate::{
         },
     },
     pop_ls1b,
+    util::table_mirror,
 };
 
 pub const QA: i16 = 255;
 pub const QB: i16 = 64;
 pub const QS: i32 = 400;
 
+type PairFeature = u32;
+
+#[derive(Copy, Clone)]
+struct InputBucket(u32);
+
+const KING_BUCKETS_WHITE: [u8; 64] = const {
+    // @todo(king-buckets) - Evaluate full [u8; 64] table vs [u8; 32]
+    table_mirror(
+        [
+            7, 7, 7, 7, /* | */ 7, 7, 7, 7, //
+            7, 7, 7, 7, /* | */ 7, 7, 7, 7, //
+            7, 7, 7, 7, /* | */ 7, 7, 7, 7, //
+            7, 7, 7, 7, /* | */ 7, 7, 7, 7, //
+            6, 6, 6, 6, /* | */ 6, 6, 6, 6, //
+            6, 6, 6, 6, /* | */ 6, 6, 6, 6, //
+            4, 4, 5, 5, /* | */ 5, 5, 4, 4, //
+            0, 1, 2, 3, /* | */ 3, 2, 1, 0, //
+        ],
+        8,
+    )
+};
+
+pub const NUM_INPUT_BUCKETS: usize = const {
+    // @todo(king-buckets) - Can this be constructed more concisely with rust syntax?
+    let mut max = 0;
+    let mut i = 0;
+    while i < 64 {
+        if KING_BUCKETS_WHITE[i] as usize > max {
+            max = KING_BUCKETS_WHITE[i] as usize;
+        }
+        i += 1;
+    }
+    max + 1
+};
+
+const _ASSERT_INPUT_BUCKETS_SIZE: () = assert!(768 * NUM_INPUT_BUCKETS <= 1 << 16);
+
+pub const KING_BUCKETS_LUT: [[InputBucket; 64]; 2] = const {
+    let mut lut = [[InputBucket(0); 64]; 2];
+    let mut sq: u16 = 0;
+
+    while sq < 64 {
+        let bucket_white = KING_BUCKETS_WHITE[sq as usize] as u32;
+        let bucket_black = KING_BUCKETS_WHITE[(sq ^ 56) as usize] as u32;
+        lut[0][sq as usize] =
+            InputBucket((if sq & 4 != 0 { 7 } else { 0 } << 16) | bucket_white * 768);
+        lut[1][sq as usize] =
+            InputBucket((if sq & 4 != 0 { 7 } else { 0 } << 16) | bucket_black * 768);
+        sq += 1;
+    }
+
+    lut
+};
+
 const EVAL_ABS_MAX: i32 = (SCORE_INF - PV_DEPTH as Eval) as i32;
 
 const LAZY_NNUE_MAX_PLY: usize = 1024;
 
-type PairFeature = u32;
+impl InputBucket {
+    #[inline(always)]
+    fn flip(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+
+    #[inline(always)]
+    fn offset(self) -> u16 {
+        self.0 as u16
+    }
+}
 
 macro_rules! feature_safety {
     ($feature_id:expr) => {{
         let feat_id = $feature_id;
-        debug_assert!(feat_id < 768, "Feature index out of bounds: {}", feat_id);
+        debug_assert!(
+            (feat_id as usize) < 768 * NUM_INPUT_BUCKETS,
+            "Feature index out of bounds: {}",
+            feat_id
+        );
         unsafe {
-            std::hint::assert_unchecked(feat_id < 768);
+            std::hint::assert_unchecked((feat_id as usize) < 768 * NUM_INPUT_BUCKETS);
         }
         feat_id as usize
     }};
@@ -41,10 +110,51 @@ fn pair_feature_from_piece_square(piece_index: u8, square: u8) -> PairFeature {
     let white_feature = [0, 0x180][is_black as usize] + piece_base + square;
     let black_feature = [0x180, 0][is_black as usize] + piece_base + (square ^ 56);
 
-    feature_safety!(white_feature);
-    feature_safety!(black_feature);
+    debug_assert!(
+        white_feature < 768,
+        "white_feature index out of bounds: {}",
+        white_feature
+    );
+    debug_assert!(
+        black_feature < 768,
+        "black_feature index out of bounds: {}",
+        black_feature
+    );
+    unsafe {
+        std::hint::assert_unchecked(white_feature < 768);
+        std::hint::assert_unchecked(black_feature < 768);
+    }
 
     ((white_feature as u32) << 16) | (black_feature as u32)
+}
+
+#[inline(always)]
+fn pair_feature_to_input_buckets(
+    feat: PairFeature,
+    w_bucket: InputBucket,
+    b_bucket: InputBucket,
+) -> PairFeature {
+    if NUM_INPUT_BUCKETS == 1 {
+        return feat;
+    }
+
+    let w_offset = w_bucket.offset() as u32;
+    let w_flip = w_bucket.flip() as u32;
+
+    let b_offset = b_bucket.offset() as u32;
+    let b_flip = b_bucket.flip() as u32;
+
+    let white_feature = (feat >> 16) & 0xFFFF;
+    let black_feature = feat & 0xFFFF;
+
+    debug_assert!(white_feature < 768);
+    debug_assert!(black_feature < 768);
+    unsafe {
+        std::hint::assert_unchecked(white_feature < 768);
+        std::hint::assert_unchecked(black_feature < 768);
+    }
+
+    ((white_feature ^ w_flip) + w_offset) << 16 | ((black_feature ^ b_flip) + b_offset)
 }
 
 #[inline]
@@ -120,7 +230,7 @@ pub struct Network<const HS: usize, const OB: usize>
 where
     [(); 2 * HS]:,
 {
-    feature_weights: [Accumulator<HS, OB>; 768],
+    feature_weights: [Accumulator<HS, OB>; 768 * NUM_INPUT_BUCKETS],
     feature_bias: Accumulator<HS, OB>,
     output_weights: [[i16; 2 * HS]; OB],
     output_bias: [i16; OB],
@@ -133,19 +243,19 @@ where
     #[inline(always)]
     pub fn evaluate_naive(
         &self,
-        us: &Accumulator<HS, OB>,
-        them: &Accumulator<HS, OB>,
+        stm: &Accumulator<HS, OB>,
+        ntm: &Accumulator<HS, OB>,
         bucket: u8,
     ) -> i16 {
         let mut output = 0;
 
         let weights = &self.output_weights[bucket as usize];
 
-        for (&input, &weight) in us.vals.iter().zip(&weights[..HS]) {
+        for (&input, &weight) in stm.vals.iter().zip(&weights[..HS]) {
             output += screlu(input) * i32::from(weight);
         }
 
-        for (&input, &weight) in them.vals.iter().zip(&weights[HS..]) {
+        for (&input, &weight) in ntm.vals.iter().zip(&weights[HS..]) {
             output += screlu(input) * i32::from(weight);
         }
 
@@ -250,6 +360,8 @@ where
     #[inline(always)]
     pub fn evaluate_fused(
         &self,
+        w_bucket: InputBucket,
+        b_bucket: InputBucket,
         src: &AccumulatorPair<HS, OB>,
         dst: &mut AccumulatorPair<HS, OB>,
         update: &NnueUpdate,
@@ -272,18 +384,42 @@ where
 
         let dot = unsafe {
             let (wsum, bsum) = match update {
-                NnueUpdate::NnueUpdateAddSub((add, sub)) => {
-                    let (wa, ba) = (feature_safety!(add >> 16), feature_safety!(add & 0xFFFF));
-                    let (ws, bs) = (feature_safety!(sub >> 16), feature_safety!(sub & 0xFFFF));
+                NnueUpdate::AddSub((add, sub)) => {
+                    let add_translated = pair_feature_to_input_buckets(*add, w_bucket, b_bucket);
+                    let sub_translated = pair_feature_to_input_buckets(*sub, w_bucket, b_bucket);
+
+                    let (wa, ba) = (
+                        feature_safety!(add_translated >> 16),
+                        feature_safety!(add_translated & 0xFFFF),
+                    );
+                    let (ws, bs) = (
+                        feature_safety!(sub_translated >> 16),
+                        feature_safety!(sub_translated & 0xFFFF),
+                    );
+
                     (
                         self.fused_apply_dot_half(&src.white, &mut dst.white, [wa], [ws], w_white),
                         self.fused_apply_dot_half(&src.black, &mut dst.black, [ba], [bs], w_black),
                     )
                 }
-                NnueUpdate::NnueUpdateAddSubSub((add, sub1, sub2)) => {
-                    let (wa, ba) = (feature_safety!(add >> 16), feature_safety!(add & 0xFFFF));
-                    let (ws1, bs1) = (feature_safety!(sub1 >> 16), feature_safety!(sub1 & 0xFFFF));
-                    let (ws2, bs2) = (feature_safety!(sub2 >> 16), feature_safety!(sub2 & 0xFFFF));
+                NnueUpdate::AddSubSub((add, sub1, sub2)) => {
+                    let add_translated = pair_feature_to_input_buckets(*add, w_bucket, b_bucket);
+                    let sub1_translated = pair_feature_to_input_buckets(*sub1, w_bucket, b_bucket);
+                    let sub2_translated = pair_feature_to_input_buckets(*sub2, w_bucket, b_bucket);
+
+                    let (wa, ba) = (
+                        feature_safety!(add_translated >> 16),
+                        feature_safety!(add_translated & 0xFFFF),
+                    );
+                    let (ws1, bs1) = (
+                        feature_safety!(sub1_translated >> 16),
+                        feature_safety!(sub1_translated & 0xFFFF),
+                    );
+                    let (ws2, bs2) = (
+                        feature_safety!(sub2_translated >> 16),
+                        feature_safety!(sub2_translated & 0xFFFF),
+                    );
+
                     (
                         self.fused_apply_dot_half(
                             &src.white,
@@ -301,10 +437,10 @@ where
                         ),
                     )
                 }
-                NnueUpdate::NnueUpdateAddAddSubSub((add1, add2, sub1, sub2)) => {
+                NnueUpdate::AddAddSubSub((add1, add2, sub1, sub2)) => {
                     std::hint::cold_path();
                     self.add2_sub2_fused_noinline(
-                        src, dst, *add1, *add2, *sub1, *sub2, w_white, w_black,
+                        w_bucket, b_bucket, src, dst, *add1, *add2, *sub1, *sub2, w_white, w_black,
                     )
                 }
             };
@@ -330,6 +466,8 @@ where
     #[inline(never)]
     fn add2_sub2_fused_noinline(
         &self,
+        w_bucket: InputBucket,
+        b_bucket: InputBucket,
         src: &AccumulatorPair<HS, OB>,
         dst: &mut AccumulatorPair<HS, OB>,
         add1: u32,
@@ -340,10 +478,28 @@ where
         w_black: *const i16,
     ) -> (__m512i, __m512i) {
         unsafe {
-            let (wa1, ba1) = (feature_safety!(add1 >> 16), feature_safety!(add1 & 0xFFFF));
-            let (wa2, ba2) = (feature_safety!(add2 >> 16), feature_safety!(add2 & 0xFFFF));
-            let (ws1, bs1) = (feature_safety!(sub1 >> 16), feature_safety!(sub1 & 0xFFFF));
-            let (ws2, bs2) = (feature_safety!(sub2 >> 16), feature_safety!(sub2 & 0xFFFF));
+            let add1_translated = pair_feature_to_input_buckets(add1, w_bucket, b_bucket);
+            let add2_translated = pair_feature_to_input_buckets(add2, w_bucket, b_bucket);
+            let sub1_translated = pair_feature_to_input_buckets(sub1, w_bucket, b_bucket);
+            let sub2_translated = pair_feature_to_input_buckets(sub2, w_bucket, b_bucket);
+
+            let (wa1, ba1) = (
+                feature_safety!(add1_translated >> 16),
+                feature_safety!(add1_translated & 0xFFFF),
+            );
+            let (wa2, ba2) = (
+                feature_safety!(add2_translated >> 16),
+                feature_safety!(add2_translated & 0xFFFF),
+            );
+            let (ws1, bs1) = (
+                feature_safety!(sub1_translated >> 16),
+                feature_safety!(sub1_translated & 0xFFFF),
+            );
+            let (ws2, bs2) = (
+                feature_safety!(sub2_translated >> 16),
+                feature_safety!(sub2_translated & 0xFFFF),
+            );
+
             (
                 self.fused_apply_dot_half(
                     &src.white,
@@ -426,17 +582,6 @@ where
             *i += *d
         }
     }
-
-    #[inline(always)]
-    pub fn remove_feature(&mut self, feature_idx: usize, net: &Network<HS, OB>) {
-        for (i, d) in self
-            .vals
-            .iter_mut()
-            .zip(&net.feature_weights[feature_idx].vals)
-        {
-            *i -= *d
-        }
-    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -465,19 +610,29 @@ where
         let white_offset = 0;
         let black_offset = 8;
 
+        let (w_bucket, b_bucket) = if NUM_INPUT_BUCKETS == 1 {
+            // flip & offset 0
+            (InputBucket(0), InputBucket(0))
+        } else {
+            (
+                KING_BUCKETS_LUT[0][board.king_sq(false) as usize],
+                KING_BUCKETS_LUT[1][board.king_sq(true) as usize],
+            )
+        };
+
         for piece_id in PieceIndex::WhiteKing as usize..=PieceIndex::WhitePawn as usize {
             let mut board = bitboards[piece_id + white_offset];
 
             while board != 0 {
                 let sq_index = pop_ls1b!(board) as usize;
-                self.add_piece(piece_id + white_offset, sq_index, net);
+                self.add_piece(w_bucket, b_bucket, piece_id + white_offset, sq_index, net);
             }
 
             let mut board = bitboards[piece_id + black_offset];
 
             while board != 0 {
                 let sq_index = pop_ls1b!(board) as usize;
-                self.add_piece(piece_id + black_offset, sq_index, net);
+                self.add_piece(w_bucket, b_bucket, piece_id + black_offset, sq_index, net);
             }
         }
     }
@@ -485,6 +640,8 @@ where
     #[inline(never)]
     pub fn apply_from<const NA: usize, const NS: usize>(
         &mut self,
+        w_bucket: InputBucket,
+        b_bucket: InputBucket,
         src: &AccumulatorPair<HS, OB>,
         adds: [PairFeature; NA],
         subs: [PairFeature; NS],
@@ -492,14 +649,19 @@ where
     ) {
         assert!(HS % 128 == 0, "HS must be a multiple of 128 for SIMD apply");
 
-        let w_add_p = adds.map(|pf| net.feature_weights[feature_safety!(pf >> 16)].vals.as_ptr());
-        let b_add_p = adds.map(|pf| {
+        let adds_translated = adds.map(|pf| pair_feature_to_input_buckets(pf, w_bucket, b_bucket));
+        let subs_translated = subs.map(|pf| pair_feature_to_input_buckets(pf, w_bucket, b_bucket));
+
+        let w_add_p =
+            adds_translated.map(|pf| net.feature_weights[feature_safety!(pf >> 16)].vals.as_ptr());
+        let b_add_p = adds_translated.map(|pf| {
             net.feature_weights[feature_safety!(pf & 0xFFFF)]
                 .vals
                 .as_ptr()
         });
-        let w_sub_p = subs.map(|pf| net.feature_weights[feature_safety!(pf >> 16)].vals.as_ptr());
-        let b_sub_p = subs.map(|pf| {
+        let w_sub_p =
+            subs_translated.map(|pf| net.feature_weights[feature_safety!(pf >> 16)].vals.as_ptr());
+        let b_sub_p = subs_translated.map(|pf| {
             net.feature_weights[feature_safety!(pf & 0xFFFF)]
                 .vals
                 .as_ptr()
@@ -530,16 +692,25 @@ where
     #[inline(never)]
     fn apply_from_noinline<const NA: usize, const NS: usize>(
         &mut self,
+        w_bucket: InputBucket,
+        b_bucket: InputBucket,
         src: &AccumulatorPair<HS, OB>,
         adds: [PairFeature; NA],
         subs: [PairFeature; NS],
         net: &Network<HS, OB>,
     ) {
-        self.apply_from(src, adds, subs, net)
+        self.apply_from(w_bucket, b_bucket, src, adds, subs, net)
     }
 
     #[inline(always)]
-    pub fn add_piece(&mut self, piece_id: usize, to_sq: usize, net: &Network<HS, OB>) {
+    pub fn add_piece(
+        &mut self,
+        w_bucket: InputBucket,
+        b_bucket: InputBucket,
+        piece_id: usize,
+        to_sq: usize,
+        net: &Network<HS, OB>,
+    ) {
         debug_assert!(
             piece_id != PieceIndex::WhiteNullPiece as usize
                 && piece_id != PieceIndex::WhitePad as usize
@@ -547,10 +718,14 @@ where
                 && piece_id != PieceIndex::BlackPad as usize
         );
 
-        let (white_feature, black_feature) = Self::calc_feature_indices(piece_id, to_sq);
+        let pf = pair_feature_to_input_buckets(
+            pair_feature_from_piece_square(piece_id as u8, to_sq as u8),
+            w_bucket,
+            b_bucket,
+        );
 
-        self.white.add_feature(white_feature, net);
-        self.black.add_feature(black_feature, net);
+        self.white.add_feature((pf >> 16) as usize, net);
+        self.black.add_feature((pf & 0xFFFF) as usize, net);
     }
 
     #[inline(always)]
@@ -567,9 +742,9 @@ where
 
 #[derive(Debug, Clone, Copy)]
 pub enum NnueUpdate {
-    NnueUpdateAddSub((u32, u32)),
-    NnueUpdateAddSubSub((u32, u32, u32)),
-    NnueUpdateAddAddSubSub((u32, u32, u32, u32)),
+    AddSub((u32, u32)),
+    AddSubSub((u32, u32, u32)),
+    AddAddSubSub((u32, u32, u32, u32)),
 }
 
 impl NnueUpdate {
@@ -578,7 +753,7 @@ impl NnueUpdate {
         let sub = pair_feature_from_piece_square(from_piece_id, from_sq);
         let add = pair_feature_from_piece_square(to_piece_id, to_sq);
 
-        NnueUpdate::NnueUpdateAddSub((add, sub))
+        NnueUpdate::AddSub((add, sub))
     }
 
     #[inline(always)]
@@ -593,7 +768,7 @@ impl NnueUpdate {
         let add = pair_feature_from_piece_square(to_piece_id, to_sq);
         let sub1 = pair_feature_from_piece_square(from_piece_id, from_sq);
         let sub2 = pair_feature_from_piece_square(captured_piece_id, captured_sq);
-        NnueUpdate::NnueUpdateAddSubSub((add, sub1, sub2))
+        NnueUpdate::AddSubSub((add, sub1, sub2))
     }
 
     #[inline(always)]
@@ -609,12 +784,12 @@ impl NnueUpdate {
         let add2 = pair_feature_from_piece_square(king_piece_id, king_to_sq);
         let sub1 = pair_feature_from_piece_square(rook_piece_id, rook_from_sq);
         let sub2 = pair_feature_from_piece_square(king_piece_id, king_from_sq);
-        NnueUpdate::NnueUpdateAddAddSubSub((add1, add2, sub1, sub2))
+        NnueUpdate::AddAddSubSub((add1, add2, sub1, sub2))
     }
 }
 
 pub trait UpdatableNnue {
-    fn make_move(&mut self, mv: NnueUpdate);
+    fn make_move(&mut self, mv: NnueUpdate, board: &chess_v2::ChessGame);
     fn rollback_move(&mut self);
 }
 
@@ -627,10 +802,11 @@ where
 {
     accumulators: Vec<AccumulatorPair<HS, OB>>,
 
-    updates: [NnueUpdate; LAZY_NNUE_MAX_PLY],
     updates_len: usize,
-    applied_accumulators: [usize; LAZY_NNUE_MAX_PLY],
     applied_len: usize,
+    updates: [NnueUpdate; LAZY_NNUE_MAX_PLY],
+    applied_accumulators: [usize; LAZY_NNUE_MAX_PLY],
+    king_squares: [u16; LAZY_NNUE_MAX_PLY + 1],
 }
 
 impl<const HS: usize, const OB: usize> LazyNnue<HS, OB>
@@ -649,11 +825,11 @@ where
             }
 
             (&raw mut (*ptr).accumulators).write(accumulators);
-            (&raw mut (*ptr).updates)
-                .write([NnueUpdate::NnueUpdateAddSub((0, 0)); LAZY_NNUE_MAX_PLY]);
+            (&raw mut (*ptr).updates).write([NnueUpdate::AddSub((0, 0)); LAZY_NNUE_MAX_PLY]);
             (&raw mut (*ptr).updates_len).write(0);
             (&raw mut (*ptr).applied_accumulators).write([0; LAZY_NNUE_MAX_PLY]);
             (&raw mut (*ptr).applied_len).write(0);
+            (&raw mut (*ptr).king_squares).write([0; LAZY_NNUE_MAX_PLY + 1]);
 
             Box::from_raw(ptr)
         }
@@ -667,10 +843,18 @@ where
 
         self.accumulators[0].load(board, net);
         self.updates_len = 0;
+
+        self.king_squares[self.updates_len] =
+            (board.king_sq(true) as u16) << 8 | (board.king_sq(false) as u16);
     }
 
     #[inline(always)]
-    pub fn evaluate(&mut self, net: &Network<HS, OB>, b_move: bool, bucket: u8) -> i16 {
+    pub fn evaluate(
+        &mut self,
+        net: &Network<HS, OB>,
+        board: &chess_v2::ChessGame,
+        bucket: u8,
+    ) -> i16 {
         debug_assert!(self.applied_len > 0 && self.applied_len <= LAZY_NNUE_MAX_PLY);
 
         // Safety: load() seeds one entry and rollback never pops below it.
@@ -689,80 +873,186 @@ where
 
         let ply = self.updates_len.min(LAZY_NNUE_MAX_PLY - 1);
 
+        let b_move = board.b_move();
+
         if ply > start {
-            for i in start + 1..ply {
-                let update = unsafe { self.updates.get_unchecked(i - 1) };
+            let (w_bucket, b_bucket, bucket_change_flags) = if NUM_INPUT_BUCKETS == 1 {
+                // flip & offset 0
+                (InputBucket(0), InputBucket(0), 0)
+            } else {
+                let (start_king_squares, ply_king_squares) = unsafe {
+                    (
+                        *self.king_squares.get_unchecked(start),
+                        *self.king_squares.get_unchecked(ply),
+                    )
+                };
 
-                let (prev, acc) = unsafe { self.accumulators.split_at_mut_unchecked(i) };
+                let w_start_king_sq = (start_king_squares & 0xFF) as u8;
+                let b_start_king_sq = (start_king_squares >> 8) as u8;
 
-                debug_assert!(
-                    !prev.is_empty(),
-                    "No previous accumulator for ply {}, cannot apply update",
-                    i
-                );
-                debug_assert!(
-                    !acc.is_empty(),
-                    "No accumulator allocated for ply {}, cannot apply update",
-                    i
-                );
+                let w_ply_king_sq = (ply_king_squares & 0xFF) as u8;
+                let b_ply_king_sq = (ply_king_squares >> 8) as u8;
 
-                let prev = unsafe { prev.last().unwrap_unchecked() };
+                let w_start_bucket = KING_BUCKETS_LUT[0][w_start_king_sq as usize];
+                let b_start_bucket = KING_BUCKETS_LUT[1][b_start_king_sq as usize];
 
-                // assert!(
-                //     acc.first_mut().is_some(),
-                //     "Accumulator not allocated for ply {}",
-                //     i
-                // );
+                let w_ply_bucket = KING_BUCKETS_LUT[0][w_ply_king_sq as usize];
+                let b_ply_bucket = KING_BUCKETS_LUT[1][b_ply_king_sq as usize];
 
-                let acc = unsafe { acc.first_mut().unwrap_unchecked() };
+                (
+                    w_ply_bucket,
+                    b_ply_bucket,
+                    ((w_ply_bucket.0 != w_start_bucket.0) as u8) << 0
+                        | (((b_ply_bucket.0 != b_start_bucket.0) as u8) << 1),
+                )
+            };
 
-                match update {
-                    NnueUpdate::NnueUpdateAddSub((add, sub)) => {
-                        acc.apply_from(prev, [*add], [*sub], net);
+            if bucket_change_flags == 0 {
+                for i in start + 1..ply {
+                    let update = unsafe { self.updates.get_unchecked(i - 1) };
+
+                    let (prev, acc) = unsafe { self.accumulators.split_at_mut_unchecked(i) };
+
+                    debug_assert!(
+                        !prev.is_empty(),
+                        "No previous accumulator for ply {}, cannot apply update",
+                        i
+                    );
+                    debug_assert!(
+                        !acc.is_empty(),
+                        "No accumulator allocated for ply {}, cannot apply update",
+                        i
+                    );
+
+                    let prev = unsafe { prev.last().unwrap_unchecked() };
+
+                    // assert!(
+                    //     acc.first_mut().is_some(),
+                    //     "Accumulator not allocated for ply {}",
+                    //     i
+                    // );
+
+                    let acc = unsafe { acc.first_mut().unwrap_unchecked() };
+
+                    match update {
+                        NnueUpdate::AddSub((add, sub)) => {
+                            acc.apply_from(w_bucket, b_bucket, prev, [*add], [*sub], net);
+                        }
+                        NnueUpdate::AddSubSub((add, sub1, sub2)) => {
+                            acc.apply_from(w_bucket, b_bucket, prev, [*add], [*sub1, *sub2], net);
+                        }
+                        NnueUpdate::AddAddSubSub((add1, add2, sub1, sub2)) => {
+                            std::hint::cold_path();
+                            acc.apply_from_noinline(
+                                w_bucket,
+                                b_bucket,
+                                prev,
+                                [*add1, *add2],
+                                [*sub1, *sub2],
+                                net,
+                            );
+                        }
                     }
-                    NnueUpdate::NnueUpdateAddSubSub((add, sub1, sub2)) => {
-                        acc.apply_from(prev, [*add], [*sub1, *sub2], net);
-                    }
-                    NnueUpdate::NnueUpdateAddAddSubSub((add1, add2, sub1, sub2)) => {
-                        std::hint::cold_path();
-                        acc.apply_from_noinline(prev, [*add1, *add2], [*sub1, *sub2], net);
-                    }
+
+                    // @todo(king-buckets) - Currently compare exact king squares to the current ply. TODO: check specific
+                    // buckets & flips for a more accurate comparison to push intermediate updates.
+                    let same_king_squares = if NUM_INPUT_BUCKETS > 1 {
+                        unsafe {
+                            (*self.king_squares.get_unchecked(i)
+                                == *self.king_squares.get_unchecked(ply))
+                                as usize
+                        }
+                    } else {
+                        1
+                    };
+
+                    debug_assert!(self.applied_len < LAZY_NNUE_MAX_PLY);
+                    unsafe {
+                        *self
+                            .applied_accumulators
+                            .get_unchecked_mut(self.applied_len) = i
+                    };
+
+                    self.applied_len += same_king_squares;
                 }
 
+                let update = unsafe { self.updates.get_unchecked(ply - 1) };
+                let (prev, acc) = unsafe { self.accumulators.split_at_mut_unchecked(ply) };
+
+                debug_assert!(!prev.is_empty());
+                debug_assert!(!acc.is_empty());
+
+                // Safety: ply > start >= 0 so both sides of the split are non-empty.
+                let prev = unsafe { prev.last().unwrap_unchecked() };
+                let acc = unsafe { acc.first_mut().unwrap_unchecked() };
+
+                let output =
+                    net.evaluate_fused(w_bucket, b_bucket, prev, acc, update, b_move, bucket);
                 debug_assert!(self.applied_len < LAZY_NNUE_MAX_PLY);
                 unsafe {
                     *self
                         .applied_accumulators
-                        .get_unchecked_mut(self.applied_len) = i
+                        .get_unchecked_mut(self.applied_len) = ply
                 };
                 self.applied_len += 1;
+                output
+            } else {
+                std::hint::cold_path();
+                debug_assert!(NUM_INPUT_BUCKETS > 1);
+                self.evaluate_bucket_refresh(board, bucket_change_flags, ply, bucket, net)
             }
-
-            let update = unsafe { self.updates.get_unchecked(ply - 1) };
-            let (prev, acc) = unsafe { self.accumulators.split_at_mut_unchecked(ply) };
-
-            debug_assert!(!prev.is_empty());
-            debug_assert!(!acc.is_empty());
-
-            // Safety: ply > start >= 0 so both sides of the split are non-empty.
-            let prev = unsafe { prev.last().unwrap_unchecked() };
-            let acc = unsafe { acc.first_mut().unwrap_unchecked() };
-
-            let output = net.evaluate_fused(prev, acc, update, b_move, bucket);
-            debug_assert!(self.applied_len < LAZY_NNUE_MAX_PLY);
-            unsafe {
-                *self
-                    .applied_accumulators
-                    .get_unchecked_mut(self.applied_len) = ply
-            };
-            self.applied_len += 1;
-            output
         } else {
             let acc = unsafe { self.accumulators.get_unchecked(ply) };
 
             let stm = [&acc.white, &acc.black][b_move as usize];
             let ntm = [&acc.black, &acc.white][b_move as usize];
             net.evaluate(stm, ntm, bucket)
+        }
+    }
+
+    #[inline(never)]
+    pub fn evaluate_bucket_refresh(
+        &mut self,
+        board: &chess_v2::ChessGame,
+        _bucket_change_flags: u8,
+        ply: usize,
+        bucket: u8,
+        net: &Network<HS, OB>,
+    ) -> i16 {
+        let acc = unsafe { self.accumulators.get_unchecked_mut(ply) };
+
+        acc.load(board, net);
+
+        debug_assert!(self.applied_len < LAZY_NNUE_MAX_PLY);
+        unsafe {
+            *self
+                .applied_accumulators
+                .get_unchecked_mut(self.applied_len) = ply
+        };
+        self.applied_len += 1;
+
+        let stm = [&acc.white, &acc.black][board.b_move() as usize];
+        let ntm = [&acc.black, &acc.white][board.b_move() as usize];
+        net.evaluate(stm, ntm, bucket)
+    }
+
+    #[inline(always)]
+    fn update_input_buckets(&mut self, board: &chess_v2::ChessGame) {
+        if NUM_INPUT_BUCKETS < 2 {
+            return;
+        }
+
+        let b_move = !board.b_move();
+        let king_sq = board.king_sq(b_move);
+        unsafe {
+            let stm_shift = (b_move as u16) << 3;
+            let stm_king_square = (king_sq as u16) << stm_shift;
+
+            let ntm_mask = !(0xFFu16 << stm_shift);
+            let ntm_king_square = self.king_squares.get_unchecked(self.updates_len) & ntm_mask;
+
+            *self.king_squares.get_unchecked_mut(self.updates_len + 1) =
+                stm_king_square | ntm_king_square;
         }
     }
 }
@@ -772,12 +1062,16 @@ where
     [(); 2 * HS]:,
 {
     #[inline(always)]
-    fn make_move(&mut self, mv: NnueUpdate) {
+    fn make_move(&mut self, mv: NnueUpdate, board: &chess_v2::ChessGame) {
         debug_assert!(self.updates_len < LAZY_NNUE_MAX_PLY);
 
         // Safety: search depth is bounded far below LAZY_NNUE_MAX_PLY by
         // PV_DEPTH and the quiescence move-stack guard.
-        unsafe { *self.updates.get_unchecked_mut(self.updates_len) = mv };
+        unsafe {
+            self.update_input_buckets(board);
+
+            *self.updates.get_unchecked_mut(self.updates_len) = mv;
+        };
         self.updates_len += 1;
     }
 
