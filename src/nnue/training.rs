@@ -174,6 +174,7 @@ fn run<const OB: usize, I: SparseInputType<RequiredDataType = ChessBoard>>(
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
             let l0 = input_layer(builder, hidden_size);
+            // l0.init_with_effective_input_size(768);
             let l1 = builder.new_affine("l1", 2 * hidden_size, OB);
 
             let stm_hidden = l0.forward(stm_inputs).screlu();
