@@ -1,15 +1,21 @@
 use bullet::{
     LocalSettings, TrainingSchedule, TrainingSteps,
     game::{
-        formats::sfbinpack::{
-            chess::{r#move::MoveType, piecetype::PieceType},
-            *,
+        formats::{
+            bulletformat::ChessBoard,
+            sfbinpack::{
+                chess::{r#move::MoveType, piecetype::PieceType},
+                *,
+            },
         },
-        inputs,
+        inputs::{self, SparseInputType},
         outputs::MaterialCount,
     },
     lr,
-    nn::optimiser,
+    nn::{
+        Affine, InitSettings, ModelBuilder, Shape,
+        optimiser::{self, AdamWParams},
+    },
     trainer::{save::SavedFormat, settings::TestDataset},
     value::{ValueTrainerBuilder, loader},
     wdl,
@@ -87,61 +93,103 @@ pub fn train<const OB: usize>(
 
     std::thread::sleep(std::time::Duration::from_secs(1));
 
-    if OB == 1 {
-        let mut trainer = ValueTrainerBuilder::default()
-            .dual_perspective()
-            // clipping [-1.98, 1.98]
-            .optimiser(optimiser::AdamW)
-            .inputs(inputs::Chess768)
-            .save_format(&[
-                SavedFormat::id("l0w").round().quantise::<i16>(nnue::QA),
-                SavedFormat::id("l0b").round().quantise::<i16>(nnue::QA),
-                SavedFormat::id("l1w").round().quantise::<i16>(nnue::QB),
-                SavedFormat::id("l1b")
-                    .round()
-                    .quantise::<i16>(nnue::QA * nnue::QB),
-            ])
-            // `target` == wdl * game_result + (1 - wdl) * sigmoid(search score in centipawns / SCALE)
-            .loss_fn(|output, target| output.sigmoid().squared_error(target))
-            .build(|builder, stm_inputs, ntm_inputs| {
-                let l0 = builder.new_affine("l0", 768, hidden_size);
-                let l1 = builder.new_affine("l1", 2 * hidden_size, 1);
-
-                let stm_hidden = l0.forward(stm_inputs).screlu();
-                let ntm_hidden = l0.forward(ntm_inputs).screlu();
-                let hidden_layer = stm_hidden.concat(ntm_hidden);
-                l1.forward(hidden_layer)
-            });
-
-        trainer.run(&schedule, &settings, &data_loader);
+    if nnue::NUM_INPUT_BUCKETS == 1 {
+        run::<OB, _>(
+            inputs::Chess768,
+            hidden_size,
+            &schedule,
+            &settings,
+            &data_loader,
+        );
     } else {
-        let mut trainer = ValueTrainerBuilder::default()
-            .dual_perspective()
-            .optimiser(optimiser::AdamW)
-            .inputs(inputs::Chess768)
-            .output_buckets(MaterialCount::<OB>)
-            .save_format(&[
-                SavedFormat::id("l0w").round().quantise::<i16>(nnue::QA),
-                SavedFormat::id("l0b").round().quantise::<i16>(nnue::QA),
-                SavedFormat::id("l1w")
-                    .round()
-                    .quantise::<i16>(nnue::QB)
-                    .transpose(),
-                SavedFormat::id("l1b")
-                    .round()
-                    .quantise::<i16>(nnue::QA * nnue::QB),
-            ])
-            .loss_fn(|output, target| output.sigmoid().squared_error(target))
-            .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
-                let l0 = builder.new_affine("l0", 768, hidden_size);
-                let l1 = builder.new_affine("l1", 2 * hidden_size, OB);
+        let inputs = inputs::ChessBucketsMirrored::new(nnue::KING_BUCKET_LAYOUT);
+        run::<OB, _>(inputs, hidden_size, &schedule, &settings, &data_loader);
+    }
+}
 
-                let stm_hidden = l0.forward(stm_inputs).screlu();
-                let ntm_hidden = l0.forward(ntm_inputs).screlu();
-                let hidden_layer = stm_hidden.concat(ntm_hidden);
-                l1.forward(hidden_layer).select(output_buckets)
-            });
+fn input_layer(builder: &ModelBuilder, hidden_size: usize) -> Affine<'_> {
+    let mut l0 = builder.new_affine("l0", 768 * nnue::NUM_INPUT_BUCKETS, hidden_size);
 
-        trainer.run(&schedule, &settings, &data_loader);
+    if nnue::NUM_INPUT_BUCKETS > 1 {
+        let l0f = builder.new_weights("l0f", Shape::new(hidden_size, 768), InitSettings::Zeroed);
+        l0.weights = l0.weights + l0f.repeat(nnue::NUM_INPUT_BUCKETS);
+    }
+
+    l0
+}
+
+fn input_weights_format() -> SavedFormat {
+    let l0w = SavedFormat::id("l0w");
+    let l0w = if nnue::NUM_INPUT_BUCKETS > 1 {
+        l0w.transform(|store, weights| {
+            let factoriser = store
+                .get("l0f")
+                .values
+                .f32()
+                .repeat(nnue::NUM_INPUT_BUCKETS);
+            weights
+                .into_iter()
+                .zip(factoriser)
+                .map(|(w, f)| w + f)
+                .collect()
+        })
+    } else {
+        l0w
     };
+
+    l0w.round().quantise::<i16>(nnue::QA)
+}
+
+fn run<const OB: usize, I: SparseInputType<RequiredDataType = ChessBoard>>(
+    inputs: I,
+    hidden_size: usize,
+    schedule: &TrainingSchedule<lr::CosineDecayLR, wdl::ConstantWDL>,
+    settings: &LocalSettings,
+    data_loader: &loader::SfBinpackLoader<
+        impl Fn(&TrainingDataEntry) -> bool + Clone + Send + Sync + 'static,
+    >,
+) {
+    let factorised_clipping = AdamWParams {
+        max_weight: 0.99,
+        min_weight: -0.99,
+        ..Default::default()
+    };
+
+    let mut trainer = ValueTrainerBuilder::default()
+        .dual_perspective()
+        .optimiser(optimiser::AdamW)
+        .inputs(inputs)
+        .output_buckets(MaterialCount::<OB>)
+        .save_format(&[
+            input_weights_format(),
+            SavedFormat::id("l0b").round().quantise::<i16>(nnue::QA),
+            SavedFormat::id("l1w")
+                .round()
+                .quantise::<i16>(nnue::QB)
+                .transpose(),
+            SavedFormat::id("l1b")
+                .round()
+                .quantise::<i16>(nnue::QA * nnue::QB),
+        ])
+        .loss_fn(|output, target| output.sigmoid().squared_error(target))
+        .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
+            let l0 = input_layer(builder, hidden_size);
+            let l1 = builder.new_affine("l1", 2 * hidden_size, OB);
+
+            let stm_hidden = l0.forward(stm_inputs).screlu();
+            let ntm_hidden = l0.forward(ntm_inputs).screlu();
+            let hidden_layer = stm_hidden.concat(ntm_hidden);
+            l1.forward(hidden_layer).select(output_buckets)
+        });
+
+    if nnue::NUM_INPUT_BUCKETS > 1 {
+        trainer
+            .optimiser
+            .set_params_for_weight("l0w", factorised_clipping);
+        trainer
+            .optimiser
+            .set_params_for_weight("l0f", factorised_clipping);
+    }
+
+    trainer.run(schedule, settings, data_loader);
 }

@@ -1209,10 +1209,9 @@ impl ChessGame {
         let king_index = PieceIndex::WhiteKing as usize + stm_offset;
         let king_sq = self.board.bitboards[king_index].trailing_zeros() as u8;
 
-        unsafe {
-            debug_assert!(king_sq < 64);
-            std::hint::assert_unchecked(king_sq < 64);
-        }
+        debug_assert!(king_sq < 64);
+        // Safety: only called on positions reached by a legal move, which have both kings.
+        unsafe { std::hint::assert_unchecked(king_sq < 64) };
 
         king_sq
     }
