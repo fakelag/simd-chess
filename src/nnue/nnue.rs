@@ -19,34 +19,34 @@ pub const QS: i32 = 400;
 type PairFeature = u32;
 
 #[rustfmt::skip]
-// pub const KING_BUCKET_LAYOUT: [usize; 32] = table_mirror(
-//     [
-//         7, 7, 7, 7,
-//         7, 7, 7, 7,
-//         7, 7, 7, 7,
-//         7, 7, 7, 7,
-//         6, 6, 6, 6,
-//         6, 6, 6, 6,
-//         4, 4, 5, 5,
-//         0, 1, 2, 3,
-//     ],
-//     4,
-// );
-
-#[rustfmt::skip]
 pub const KING_BUCKET_LAYOUT: [usize; 32] = table_mirror(
     [
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-        0, 0, 0, 0,
+        7, 7, 7, 7,
+        7, 7, 7, 7,
+        7, 7, 7, 7,
+        7, 7, 7, 7,
+        6, 6, 6, 6,
+        6, 6, 6, 6,
+        4, 4, 5, 5,
+        0, 1, 2, 3,
     ],
     4,
 );
+
+// #[rustfmt::skip]
+// pub const KING_BUCKET_LAYOUT: [usize; 32] = table_mirror(
+//     [
+//         0, 0, 0, 0,
+//         0, 0, 0, 0,
+//         0, 0, 0, 0,
+//         0, 0, 0, 0,
+//         0, 0, 0, 0,
+//         0, 0, 0, 0,
+//         0, 0, 0, 0,
+//         0, 0, 0, 0,
+//     ],
+//     4,
+// );
 
 pub const NUM_INPUT_BUCKETS: usize = const {
     let mut max = 0;
@@ -120,6 +120,12 @@ impl InputBuckets {
         // ADD sums both black and white offsets without carrying over as long as
         // 768 * NUM_INPUT_BUCKETS <= 1 << 16 since the max offset is 768 * NB − 1.
         (feat ^ self.0 as u32) + (self.0 >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn translate_from_piece_square(self, piece_index: u8, square: u8) -> PairFeature {
+        let feat = pair_feature_from_piece_square(piece_index, square);
+        self.translate(feat)
     }
 }
 
@@ -223,6 +229,50 @@ unsafe fn apply_block<const NA: usize, const NS: usize>(
             s += 1;
         }
         v
+    }
+}
+
+#[inline(never)]
+unsafe fn accumulate_rows<const HS: usize>(
+    dst_p: *mut i16,
+    src_p: *const i16,
+    add_p: &[*const i16],
+    sub_p: &[*const i16],
+) {
+    const fn assert_block_size(hs: usize, block_size: usize) {
+        assert!(hs % block_size == 0);
+        assert!(hs >= block_size);
+    }
+
+    const { assert_block_size(HS, 512) }
+
+    // @todo - Fix codegen
+
+    unsafe {
+        for block in 0..HS / 512 {
+            for reg in 0..16 {
+                let src = src_p.add(block * 512 + 32 * reg);
+                let dst = dst_p.add(block * 512 + 32 * reg);
+
+                let mut v = _mm512_load_si512(src as *const _);
+
+                for i in 0..add_p.len() {
+                    v = _mm512_add_epi16(
+                        v,
+                        _mm512_load_si512(add_p[i].add(block * 512 + 32 * reg) as *const _),
+                    );
+                }
+
+                for i in 0..sub_p.len() {
+                    v = _mm512_sub_epi16(
+                        v,
+                        _mm512_load_si512(sub_p[i].add(block * 512 + 32 * reg) as *const _),
+                    );
+                }
+
+                _mm512_store_si512(dst as *mut _, v);
+            }
+        }
     }
 }
 
@@ -594,6 +644,75 @@ where
                 self.add_piece(buckets, piece_id, sq_index, net);
             }
         }
+
+        #[cfg(debug_assertions)]
+        {
+            let mut tmp = Self::new();
+            tmp.load_avx512(board, net);
+            debug_assert!(
+                { tmp == *self },
+                "AVX512 load does not match scalar load. bucket={:?}\n \
+            white: {:?}\nblack: {:?}\ntmp.white: {:?}\ntmp.black: {:?}",
+                buckets,
+                self.white.vals,
+                self.black.vals,
+                tmp.white.vals,
+                tmp.black.vals,
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub fn load_avx512(&mut self, board: &chess_v2::ChessGame, net: &Network<HS, OB>) {
+        let bitboards = board.bitboards();
+
+        let buckets = InputBuckets::from_board(board);
+        let mut piece_ids = chess_v2::PIECE_BITMASK;
+
+        let mut white_add_p = [std::ptr::null(); 64];
+        let mut black_add_p = [std::ptr::null(); 64];
+        let mut add_count = 0;
+
+        while piece_ids != 0 {
+            let piece_id = pop_ls1b!(piece_ids) as u8;
+            let mut board = bitboards[piece_id as usize];
+
+            while board != 0 {
+                let sq_index = pop_ls1b!(board) as u8;
+                let feat = buckets.translate_from_piece_square(piece_id, sq_index);
+
+                let white_row = net.feature_weights[(feat >> 16) as usize].vals.as_ptr();
+                let black_row = net.feature_weights[(feat & 0xFFFF) as usize].vals.as_ptr();
+
+                unsafe {
+                    // Safety: 0 <= add_count < 64
+                    *white_add_p.get_unchecked_mut(add_count) = white_row;
+                    *black_add_p.get_unchecked_mut(add_count) = black_row;
+                    add_count += 1;
+                }
+            }
+        }
+
+        debug_assert!(add_count <= 64, "add_count must not exceed 64");
+        unsafe {
+            // Safety: add_count <= 64
+            std::hint::assert_unchecked(add_count <= 64);
+        }
+
+        unsafe {
+            accumulate_rows::<HS>(
+                self.white.vals.as_mut_ptr(),
+                net.feature_bias.vals.as_ptr(),
+                &white_add_p[0..add_count],
+                &[],
+            );
+            accumulate_rows::<HS>(
+                self.black.vals.as_mut_ptr(),
+                net.feature_bias.vals.as_ptr(),
+                &black_add_p[0..add_count],
+                &[],
+            );
+        }
     }
 
     #[inline(never)]
@@ -945,13 +1064,15 @@ where
         // Safety: ply < LAZY_NNUE_MAX_PLY == accumulators.len().
         let acc = unsafe { self.accumulators.get_unchecked_mut(ply) };
 
-        acc.load(board, net);
+        acc.load_avx512(board, net);
 
         let b_move = board.b_move();
 
         let stm = [&acc.white, &acc.black][b_move as usize];
         let ntm = [&acc.black, &acc.white][b_move as usize];
         let output = net.evaluate(stm, ntm, bucket);
+
+        // Walk and construct acc back until the bucket change move
 
         let buckets = self.input_buckets[ply];
         let mut first = ply;
@@ -978,6 +1099,7 @@ where
                     acc.apply_from(buckets, next, [sub1, sub2], [add], net);
                 }
                 NnueUpdate::AddAddSubSub((add1, add2, sub1, sub2)) => {
+                    std::hint::cold_path();
                     acc.apply_from_noinline(buckets, next, [sub1, sub2], [add1, add2], net);
                 }
             }
