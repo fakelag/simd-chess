@@ -246,31 +246,32 @@ unsafe fn accumulate_rows<const HS: usize>(
 
     const { assert_block_size(HS, 512) }
 
-    // @todo - Fix codegen
-
     unsafe {
         for block in 0..HS / 512 {
-            for reg in 0..16 {
-                let src = src_p.add(block * 512 + 32 * reg);
-                let dst = dst_p.add(block * 512 + 32 * reg);
+            let mut accs: [__m512i; 16] = std::array::from_fn(|reg| {
+                _mm512_load_si512(src_p.add(block * 512 + 32 * reg) as *const _)
+            });
 
-                let mut v = _mm512_load_si512(src as *const _);
-
-                for i in 0..add_p.len() {
-                    v = _mm512_add_epi16(
-                        v,
+            for i in 0..add_p.len() {
+                for reg in 0..16 {
+                    accs[reg] = _mm512_add_epi16(
+                        accs[reg],
                         _mm512_load_si512(add_p[i].add(block * 512 + 32 * reg) as *const _),
                     );
                 }
+            }
 
-                for i in 0..sub_p.len() {
-                    v = _mm512_sub_epi16(
-                        v,
+            for i in 0..sub_p.len() {
+                for reg in 0..16 {
+                    accs[reg] = _mm512_sub_epi16(
+                        accs[reg],
                         _mm512_load_si512(sub_p[i].add(block * 512 + 32 * reg) as *const _),
                     );
                 }
+            }
 
-                _mm512_store_si512(dst as *mut _, v);
+            for reg in 0..16 {
+                _mm512_store_si512(dst_p.add(block * 512 + 32 * reg) as *mut _, accs[reg]);
             }
         }
     }
