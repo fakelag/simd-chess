@@ -246,6 +246,8 @@ unsafe fn accumulate_rows<const HS: usize>(
 
     const { assert_block_size(HS, 512) }
 
+    // Safety: the caller passes 64-byte aligned pointers to [i16; HS]. dst == src is allowed,
+    // but dst must not partially overlap src or a row.
     unsafe {
         for block in 0..HS / 512 {
             let mut accs: [__m512i; 16] = std::array::from_fn(|reg| {
@@ -670,8 +672,8 @@ where
         let buckets = InputBuckets::from_board(board);
         let mut piece_ids = chess_v2::PIECE_BITMASK;
 
-        let mut white_add_p = [std::ptr::null(); 64];
-        let mut black_add_p = [std::ptr::null(); 64];
+        let mut white_add_p = [std::mem::MaybeUninit::<*const i16>::uninit(); 64];
+        let mut black_add_p = [std::mem::MaybeUninit::<*const i16>::uninit(); 64];
         let mut add_count = 0;
 
         while piece_ids != 0 {
@@ -682,13 +684,18 @@ where
                 let sq_index = pop_ls1b!(board) as u8;
                 let feat = buckets.translate_from_piece_square(piece_id, sq_index);
 
-                let white_row = net.feature_weights[(feat >> 16) as usize].vals.as_ptr();
-                let black_row = net.feature_weights[(feat & 0xFFFF) as usize].vals.as_ptr();
+                let white_row = net.feature_weights[feature_safety!(feat >> 16)]
+                    .vals
+                    .as_ptr();
+                let black_row = net.feature_weights[feature_safety!(feat & 0xFFFF)]
+                    .vals
+                    .as_ptr();
 
+                debug_assert!(add_count < 64);
                 unsafe {
-                    // Safety: 0 <= add_count < 64
-                    *white_add_p.get_unchecked_mut(add_count) = white_row;
-                    *black_add_p.get_unchecked_mut(add_count) = black_row;
+                    // Safety: piece bitboards are disjoint, so at most 64 squares are visited.
+                    white_add_p.get_unchecked_mut(add_count).write(white_row);
+                    black_add_p.get_unchecked_mut(add_count).write(black_row);
                     add_count += 1;
                 }
             }
@@ -700,17 +707,21 @@ where
             std::hint::assert_unchecked(add_count <= 64);
         }
 
+        // Safety: the first add_count row pointers were written above.
+        // Every pointer is to an align(64) accumulator of HS i16s.
         unsafe {
+            let white_rows = std::slice::from_raw_parts(white_add_p.as_ptr().cast(), add_count);
+            let black_rows = std::slice::from_raw_parts(black_add_p.as_ptr().cast(), add_count);
             accumulate_rows::<HS>(
                 self.white.vals.as_mut_ptr(),
                 net.feature_bias.vals.as_ptr(),
-                &white_add_p[0..add_count],
+                white_rows,
                 &[],
             );
             accumulate_rows::<HS>(
                 self.black.vals.as_mut_ptr(),
                 net.feature_bias.vals.as_ptr(),
-                &black_add_p[0..add_count],
+                black_rows,
                 &[],
             );
         }
@@ -1118,6 +1129,7 @@ where
             self.applied_len += 1;
         }
 
+        debug_assert!(self.debug_accumulator_matches(ply, board, net));
         output
     }
 
