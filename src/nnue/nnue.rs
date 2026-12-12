@@ -967,9 +967,9 @@ where
             let layout = std::alloc::Layout::new::<Self>();
             let ptr = std::alloc::alloc(layout) as *mut Self;
 
-            let mut accumulators = Vec::with_capacity(1024);
+            let mut accumulators = Vec::with_capacity(LAZY_NNUE_MAX_PLY);
 
-            for _ in 0..1024 {
+            for _ in 0..LAZY_NNUE_MAX_PLY {
                 accumulators.push(AccumulatorPair::new());
             }
 
@@ -1366,7 +1366,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{chess_v2::ChessGame, tables::Tables};
+    use crate::engine::{
+        chess_v2::{ChessGame, MV_FLAGS, MV_FLAGS_CASTLE_KING, MV_FLAGS_CASTLE_QUEEN},
+        tables::Tables,
+    };
+    use crate::util::create_move;
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
     fn synthetic_net() -> Box<Network<1536, 8>> {
@@ -1445,6 +1449,141 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn castling_update_inverse_round_trips() {
+        const FENS: [&str; 2] = [
+            "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R b KQkq - 0 1",
+        ];
+
+        let net = synthetic_net();
+        let tables = Tables::new();
+
+        for fen in FENS {
+            let mut board = ChessGame::new();
+            board.load_fen(fen, &tables).unwrap();
+
+            let mut list = [0u16; 256];
+            let count = board.gen_moves_avx512::<false, u16>(&mut list);
+            let mut castles = 0;
+
+            for &mv in &list[..count] {
+                let flags = mv & MV_FLAGS;
+                if flags != MV_FLAGS_CASTLE_KING && flags != MV_FLAGS_CASTLE_QUEEN {
+                    continue;
+                }
+
+                let mut after = board.clone();
+                let update = unsafe { after.make_move_nnue(mv, &tables) };
+                let Some(NnueUpdate::AddAddSubSub((add1, add2, sub1, sub2))) = update else {
+                    panic!("castle {mv:#06x} in {fen} gave {update:?}");
+                };
+                castles += 1;
+
+                for buckets in [
+                    InputBuckets::from_board(&board),
+                    InputBuckets::from_board(&after),
+                ] {
+                    let mut before_acc = AccumulatorPair::<1536, 8>::new();
+                    before_acc.load_avx512(buckets, &board, &net);
+                    let mut after_acc = AccumulatorPair::<1536, 8>::new();
+                    after_acc.load_avx512(buckets, &after, &net);
+
+                    let mut made = AccumulatorPair::<1536, 8>::new();
+                    made.apply_from_noinline(
+                        buckets,
+                        &before_acc,
+                        [add1, add2],
+                        [sub1, sub2],
+                        &net,
+                    );
+                    assert!(
+                        made == after_acc,
+                        "make castle {mv:#06x} in {fen}, {buckets:?}"
+                    );
+
+                    let mut unmade = AccumulatorPair::<1536, 8>::new();
+                    unmade.apply_from_noinline(
+                        buckets,
+                        &after_acc,
+                        [sub1, sub2],
+                        [add1, add2],
+                        &net,
+                    );
+                    assert!(
+                        unmade == before_acc,
+                        "unmake castle {mv:#06x} in {fen}, {buckets:?}"
+                    );
+                }
+            }
+
+            assert_eq!(castles, 2, "both castles must be legal in {fen}");
+        }
+    }
+
+    #[test]
+    fn one_side_refresh_catches_up_across_frame_round_trip() {
+        const CASES: [(&[&str], u64); 2] = [
+            (&["d3e3", "d6e6", "e3f3", "e6d6"], W_INPUT_BUCKET_MASK >> 16),
+            (&["d3e3", "d6e6", "e3d3"], W_INPUT_BUCKET_MASK),
+        ];
+
+        let net = synthetic_net();
+        let tables = Tables::new();
+
+        for (moves, unchanged_mask) in CASES {
+            let mut board = ChessGame::new();
+            board
+                .load_fen("8/8/3k4/8/8/3K4/8/8 w - - 0 1", &tables)
+                .unwrap();
+
+            let mut nnue = LazyNnue::<1536, 8>::heap_alloc();
+            nnue.load(&board, &net);
+
+            for &uci in moves {
+                let mv = board.fix_move(create_move(uci));
+                let update = unsafe { board.make_move_nnue(mv, &tables) }.unwrap();
+                nnue.make_move(update, &board);
+            }
+
+            let ply = moves.len();
+
+            if NUM_INPUT_BUCKETS > 1 {
+                let root = nnue.input_buckets[0].0;
+                let diff = root ^ nnue.input_buckets[ply].0;
+                assert!(
+                    diff & unchanged_mask == 0 && diff & !unchanged_mask != 0,
+                    "{moves:?}: only the other side may change frame"
+                );
+                assert!(
+                    nnue.input_buckets[1..ply]
+                        .iter()
+                        .any(|b| (b.0 ^ root) & unchanged_mask != 0),
+                    "{moves:?}: the unchanged side must leave its frame inside the window"
+                );
+            }
+
+            let e = nnue.evaluate(&net, &board, 0);
+
+            let mut fresh = AccumulatorPair::<1536, 8>::new();
+            fresh.load(&board, &net);
+
+            assert!(
+                nnue.accumulators[ply] == fresh,
+                "{moves:?}: accumulator mismatch"
+            );
+            assert_eq!(
+                e,
+                net.evaluate(
+                    &fresh.accs[board.b_move() as usize],
+                    &fresh.accs[!board.b_move() as usize],
+                    0
+                ),
+                "{moves:?}: eval mismatch"
+            );
         }
     }
 
