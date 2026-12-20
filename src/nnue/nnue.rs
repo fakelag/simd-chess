@@ -8,7 +8,7 @@ use crate::{
             search::PV_DEPTH,
         },
     },
-    pop_ls1b,
+    mask_intersects_1bit, pop_ls1b,
     util::table_mirror,
 };
 
@@ -63,6 +63,13 @@ pub const NUM_INPUT_BUCKETS: usize = const {
 const _: () = assert!(768 * NUM_INPUT_BUCKETS <= 1 << 16);
 
 const W_INPUT_BUCKET_MASK: u64 = 0xFFFF_0000_FFFF_0000;
+
+// Per bucket 2 sides x 2 flips, at a stride of offset >> 8 = 3 x bucket (see input_cache_slot)
+const INPUT_CACHE_SLOTS: usize = if NUM_INPUT_BUCKETS > 1 {
+    NUM_INPUT_BUCKETS * 4 * 3
+} else {
+    0
+};
 
 const KING_BUCKETS_LUT: [[u64; 64]; 2] = const {
     let mut lut = [[0; 64]; 2];
@@ -126,6 +133,15 @@ impl InputBuckets {
     fn translate_from_piece_square(self, piece_index: u8, square: u8) -> PairFeature {
         let feat = pair_feature_from_piece_square(piece_index, square);
         self.translate(feat)
+    }
+
+    #[inline(always)]
+    fn flip_and_offset(self, b_move: usize) -> (usize, usize) {
+        let bucket = self.0 >> ((b_move ^ 1) << 4);
+        (
+            (bucket & 0xFFFF) as usize,
+            ((bucket >> 32) & 0xFFFF) as usize,
+        )
     }
 }
 
@@ -233,12 +249,15 @@ unsafe fn apply_block<const NA: usize, const NS: usize>(
 }
 
 #[inline(never)]
-unsafe fn accumulate_rows<const HS: usize>(
+unsafe fn accumulate_rows<const HS: usize, F>(
     dst_p: *mut i16,
     src_p: *const i16,
     add_p: &[*const i16],
     sub_p: &[*const i16],
-) {
+    f: F,
+) where
+    F: Fn(__m512i, usize),
+{
     const fn assert_block_size(hs: usize, block_size: usize) {
         assert!(hs % block_size == 0);
         assert!(hs >= block_size);
@@ -247,7 +266,8 @@ unsafe fn accumulate_rows<const HS: usize>(
     const { assert_block_size(HS, 512) }
 
     // Safety: the caller passes 64-byte aligned pointers to [i16; HS]. dst == src is allowed,
-    // but dst must not partially overlap src or a row.
+    // but dst must not partially overlap src or a row. f gets each finished register after all
+    // loads of its block, so f's stores follow the same rule as dst.
     unsafe {
         for block in 0..HS / 512 {
             let mut accs: [__m512i; 16] = std::array::from_fn(|reg| {
@@ -274,6 +294,7 @@ unsafe fn accumulate_rows<const HS: usize>(
 
             for reg in 0..16 {
                 _mm512_store_si512(dst_p.add(block * 512 + 32 * reg) as *mut _, accs[reg]);
+                f(accs[reg], block * 512 + 32 * reg);
             }
         }
     }
@@ -625,6 +646,21 @@ where
     }
 }
 
+#[derive(Debug, Copy, Clone)]
+pub struct AccumulatorCache<const HS: usize, const OB: usize> {
+    acc: Accumulator<HS, OB>,
+    bitboards: [u64; 16],
+}
+
+impl<const HS: usize, const OB: usize> AccumulatorCache<HS, OB> {
+    pub fn new() -> Self {
+        Self {
+            acc: Accumulator { vals: [0; HS] },
+            bitboards: [0; 16],
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct AccumulatorPair<const HS: usize, const OB: usize> {
     accs: [Accumulator<HS, OB>; 2],
@@ -657,148 +693,6 @@ where
                 let sq_index = pop_ls1b!(board) as usize;
                 self.add_piece(buckets, piece_id, sq_index, net);
             }
-        }
-
-        #[cfg(debug_assertions)]
-        {
-            let mut tmp = Self::new();
-            tmp.load_avx512(buckets, board, net);
-            debug_assert!(
-                { tmp == *self },
-                "AVX512 load does not match scalar load. bucket={:?}\n \
-            white: {:?}\nblack: {:?}\ntmp.white: {:?}\ntmp.black: {:?}",
-                buckets,
-                self.accs[0].vals,
-                self.accs[1].vals,
-                tmp.accs[0].vals,
-                tmp.accs[1].vals,
-            );
-        }
-    }
-
-    fn load_avx512(
-        &mut self,
-        buckets: InputBuckets,
-        board: &chess_v2::ChessGame,
-        net: &Network<HS, OB>,
-    ) {
-        let bitboards = board.bitboards();
-
-        let mut piece_ids = chess_v2::PIECE_BITMASK;
-
-        let mut white_add_p = [std::mem::MaybeUninit::<*const i16>::uninit(); 64];
-        let mut black_add_p = [std::mem::MaybeUninit::<*const i16>::uninit(); 64];
-        let mut add_count = 0;
-
-        while piece_ids != 0 {
-            let piece_id = pop_ls1b!(piece_ids) as u8;
-            let mut board = bitboards[piece_id as usize];
-
-            while board != 0 {
-                let sq_index = pop_ls1b!(board) as u8;
-                let feat = buckets.translate_from_piece_square(piece_id, sq_index);
-
-                let white_row = net.feature_weights[feature_safety!(feat >> 16)]
-                    .vals
-                    .as_ptr();
-                let black_row = net.feature_weights[feature_safety!(feat & 0xFFFF)]
-                    .vals
-                    .as_ptr();
-
-                debug_assert!(add_count < 64);
-                unsafe {
-                    // Safety: piece bitboards are disjoint, so at most 64 squares are visited.
-                    white_add_p.get_unchecked_mut(add_count).write(white_row);
-                    black_add_p.get_unchecked_mut(add_count).write(black_row);
-                    add_count += 1;
-                }
-            }
-        }
-
-        debug_assert!(add_count <= 64, "add_count must not exceed 64");
-        unsafe {
-            // Safety: add_count <= 64
-            std::hint::assert_unchecked(add_count <= 64);
-        }
-
-        // Safety: the first add_count row pointers were written above.
-        // Every pointer is to an align(64) accumulator of HS i16s, and dst is self,
-        // which is disjoint from the net's rows and bias.
-        unsafe {
-            let white_rows = std::slice::from_raw_parts(white_add_p.as_ptr().cast(), add_count);
-            let black_rows = std::slice::from_raw_parts(black_add_p.as_ptr().cast(), add_count);
-
-            accumulate_rows::<HS>(
-                self.accs[0].vals.as_mut_ptr(),
-                net.feature_bias.vals.as_ptr(),
-                white_rows,
-                &[],
-            );
-
-            accumulate_rows::<HS>(
-                self.accs[1].vals.as_mut_ptr(),
-                net.feature_bias.vals.as_ptr(),
-                black_rows,
-                &[],
-            );
-        }
-    }
-
-    #[inline(always)]
-    fn load_single_avx512(
-        &mut self,
-        buckets: InputBuckets,
-        b_reload: bool,
-        board: &chess_v2::ChessGame,
-        net: &Network<HS, OB>,
-    ) {
-        let bitboards = board.bitboards();
-
-        let mut piece_ids = chess_v2::PIECE_BITMASK;
-
-        let mut add_p = [std::mem::MaybeUninit::<*const i16>::uninit(); 64];
-        let mut add_count = 0;
-
-        while piece_ids != 0 {
-            let piece_id = pop_ls1b!(piece_ids) as u8;
-            let mut board = bitboards[piece_id as usize];
-
-            while board != 0 {
-                let sq_index = pop_ls1b!(board) as u8;
-                let feat = buckets.translate_from_piece_square(piece_id, sq_index);
-
-                let row = net.feature_weights
-                    [feature_safety!((feat >> (((!b_reload) as u16) << 4)) & 0xFFFF)]
-                .vals
-                .as_ptr();
-
-                debug_assert!(add_count < 64);
-                unsafe {
-                    // Safety: piece bitboards are disjoint, so at most 64 squares are visited.
-                    add_p.get_unchecked_mut(add_count).write(row);
-                    add_count += 1;
-                }
-            }
-        }
-
-        debug_assert!(add_count <= 64, "add_count must not exceed 64");
-        unsafe {
-            // Safety: add_count <= 64
-            std::hint::assert_unchecked(add_count <= 64);
-        }
-
-        // Safety: the first add_count row pointers were written above.
-        // Every pointer is to an align(64) accumulator of HS i16s, and dst is self,
-        // which is disjoint from the net's rows and bias.
-        unsafe {
-            let rows = std::slice::from_raw_parts(add_p.as_ptr().cast(), add_count);
-
-            accumulate_rows::<HS>(
-                self.accs[b_reload as usize].vals.as_mut_ptr(),
-                net.feature_bias.vals.as_ptr(),
-                rows,
-                &[],
-            );
         }
     }
 
@@ -951,7 +845,11 @@ where
     applied_len: usize,
     updates: [NnueUpdate; LAZY_NNUE_MAX_PLY],
     applied_accumulators: [usize; LAZY_NNUE_MAX_PLY],
+
     input_buckets: [InputBuckets; LAZY_NNUE_MAX_PLY + 1],
+
+    // Entries persist across load() calls so each LazyNnue must use only one net
+    input_cache: Box<[AccumulatorCache<HS, OB>; INPUT_CACHE_SLOTS]>,
 
     // Add & sub buffers for row accumulating nnue updates
     add_buffer: [*const i16; 2 * LAZY_NNUE_MAX_PLY],
@@ -979,6 +877,8 @@ where
             (&raw mut (*ptr).applied_accumulators).write([0; LAZY_NNUE_MAX_PLY]);
             (&raw mut (*ptr).applied_len).write(0);
             (&raw mut (*ptr).input_buckets).write([InputBuckets::NONE; LAZY_NNUE_MAX_PLY + 1]);
+            (&raw mut (*ptr).input_cache)
+                .write(Box::new([AccumulatorCache::new(); INPUT_CACHE_SLOTS]));
             (&raw mut (*ptr).add_buffer).write([std::ptr::null(); 2 * LAZY_NNUE_MAX_PLY]);
             (&raw mut (*ptr).sub_buffer).write([std::ptr::null(); 2 * LAZY_NNUE_MAX_PLY]);
 
@@ -997,6 +897,15 @@ where
 
         if NUM_INPUT_BUCKETS > 1 {
             self.input_buckets[0] = InputBuckets::from_board(board);
+
+            let main_slot_white = Self::input_cache_slot(self.input_buckets[0], 0);
+            let main_slot_black = Self::input_cache_slot(self.input_buckets[0], 1);
+
+            self.input_cache[main_slot_white].acc.vals = self.accumulators[0].accs[0].vals;
+            self.input_cache[main_slot_black].acc.vals = self.accumulators[0].accs[1].vals;
+
+            self.input_cache[main_slot_white].bitboards = *board.bitboards();
+            self.input_cache[main_slot_black].bitboards = *board.bitboards();
         }
     }
 
@@ -1167,7 +1076,11 @@ where
         let b_reload = bucket_diff & (W_INPUT_BUCKET_MASK >> 16) != 0;
         debug_assert!(w_reload || b_reload);
 
-        if b_reload != w_reload {
+        self.refresh_accumulator_cached(ply, ply_buckets, board, b_reload, net);
+
+        if w_reload == b_reload {
+            self.refresh_accumulator_cached(ply, ply_buckets, board, false, net);
+        } else {
             let mut add_count = 0;
             let mut sub_count = 0;
 
@@ -1230,22 +1143,14 @@ where
                 let [start_acc, ply_acc] =
                     self.accumulators.get_disjoint_unchecked_mut([start, ply]);
 
-                accumulate_rows::<HS>(
+                accumulate_rows::<HS, _>(
                     ply_acc.accs[!b_reload as usize].vals.as_mut_ptr(),
                     start_acc.accs[!b_reload as usize].vals.as_ptr(),
                     self.add_buffer.get_unchecked(..add_count),
                     self.sub_buffer.get_unchecked(..sub_count),
+                    |_, _| {},
                 );
             }
-        }
-
-        // Safety: ply < LAZY_NNUE_MAX_PLY == accumulators.len().
-        let pair = unsafe { self.accumulators.get_unchecked_mut(ply) };
-
-        if w_reload == b_reload {
-            pair.load_avx512(ply_buckets, board, net);
-        } else {
-            pair.load_single_avx512(ply_buckets, b_reload, board, net);
         }
 
         // Walk and construct acc back until the bucket change move
@@ -1303,6 +1208,125 @@ where
         let ntm = &pair.accs[!b_move as usize];
 
         net.evaluate(stm, ntm, output_bucket)
+    }
+
+    fn refresh_accumulator_cached(
+        &mut self,
+        ply: usize,
+        buckets: InputBuckets,
+        board: &chess_v2::ChessGame,
+        b_reload: bool,
+        net: &Network<HS, OB>,
+    ) {
+        let bitboards = board.bitboards();
+
+        // Safety: input_cache_slot is < INPUT_CACHE_SLOTS.
+        let input_cache = unsafe {
+            self.input_cache
+                .get_unchecked_mut(Self::input_cache_slot(buckets, b_reload as usize))
+        };
+
+        let feat_offset = (b_reload as usize ^ 1) << 4;
+
+        let mut add_buf = [std::mem::MaybeUninit::<*const i16>::uninit(); 64];
+        let mut sub_buf = [std::mem::MaybeUninit::<*const i16>::uninit(); 64];
+
+        let mut add_count = 0;
+        let mut sub_count = 0;
+
+        let (cache_diff, piece_count) = input_cache
+            .bitboards
+            .iter()
+            .zip(bitboards)
+            .fold((0, 0), |(d, n), (a, b)| {
+                (d + (a ^ b).count_ones(), n + b.count_ones())
+            });
+
+        let use_cache = cache_diff < piece_count;
+        let cache_acc = input_cache.acc.vals.as_mut_ptr();
+
+        let (base_board, base_weights) = if use_cache {
+            (&input_cache.bitboards, cache_acc as *const i16)
+        } else {
+            (&[0; 16], net.feature_bias.vals.as_ptr())
+        };
+
+        let mut piece_ids = chess_v2::PIECE_BITMASK;
+
+        while piece_ids != 0 {
+            let piece_id = pop_ls1b!(piece_ids) as usize;
+            let board = bitboards[piece_id];
+
+            let add_board = board & !base_board[piece_id];
+            let sub_board = base_board[piece_id] & !board;
+
+            let mut all_boards = add_board | sub_board;
+
+            while all_boards != 0 {
+                let sq_index = pop_ls1b!(all_boards) as u8;
+                let sq_mask = 1 << sq_index;
+
+                let feat = buckets.translate_from_piece_square(piece_id as u8, sq_index);
+
+                let feat_weights = net.feature_weights
+                    [feature_safety!((feat >> feat_offset) & 0xFFFF)]
+                .vals
+                .as_ptr();
+
+                debug_assert!(add_count < 64 && sub_count < 64);
+                // Safety: each visited square raises exactly one count. The cache path visits
+                // cache_diff < piece_count <= 64 squares. The full path visits piece_count <= 64
+                // squares and only adds.
+                unsafe {
+                    add_buf.get_unchecked_mut(add_count).write(feat_weights);
+                    sub_buf.get_unchecked_mut(sub_count).write(feat_weights);
+                }
+
+                add_count += mask_intersects_1bit!(sq_mask, add_board, sq_index) as usize;
+                sub_count += mask_intersects_1bit!(sq_mask, sub_board, sq_index) as usize;
+            }
+        }
+
+        // Safety: the first add_count and sub_count row pointers were written above. dst is
+        // acc[ply] and the closure stores onto this entrys acc (64-byte aligned [i16; HS] arrays
+        // that are disjoint from each other). src is the bias or that same acc.
+        unsafe {
+            // Safety: ply < LAZY_NNUE_MAX_PLY == accumulators.len().
+            let pair = self.accumulators.get_unchecked_mut(ply);
+
+            input_cache.bitboards = *board.bitboards();
+
+            accumulate_rows::<HS, _>(
+                pair.accs[b_reload as usize].vals.as_mut_ptr(),
+                base_weights,
+                std::slice::from_raw_parts(add_buf.as_ptr().cast(), add_count),
+                std::slice::from_raw_parts(sub_buf.as_ptr().cast(), sub_count),
+                |vec, block_offset: usize| {
+                    _mm512_store_si512(cache_acc.add(block_offset) as *mut _, vec);
+                },
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn input_cache_slot(bucket: InputBuckets, b_reload: usize) -> usize {
+        debug_assert!(b_reload <= 1, "b_reload must be 0 or 1");
+        unsafe {
+            std::hint::assert_unchecked(b_reload <= 1);
+        }
+
+        let (flip, offset) = bucket.flip_and_offset(b_reload);
+        let cache_slot = ((offset >> 8) << 2) | ((flip & 1) << 1) | (b_reload as usize);
+
+        debug_assert!(
+            cache_slot < INPUT_CACHE_SLOTS,
+            "cache_slot must be within bounds"
+        );
+        unsafe {
+            std::hint::assert_unchecked(cache_slot < INPUT_CACHE_SLOTS);
+        }
+
+        cache_slot
     }
 
     fn debug_accumulator_matches(
@@ -1406,6 +1430,105 @@ mod tests {
         KING_BUCKET_LAYOUT[(sq / 8) * 4 + [0, 1, 2, 3, 3, 2, 1, 0][sq % 8]]
     }
 
+    fn pair_in_frame(
+        buckets: InputBuckets,
+        bitboards: &[u64; 16],
+        net: &Network<1536, 8>,
+    ) -> AccumulatorPair<1536, 8> {
+        let mut pair = AccumulatorPair {
+            accs: [Accumulator::new(net); 2],
+        };
+        let mut piece_ids = chess_v2::PIECE_BITMASK;
+
+        while piece_ids != 0 {
+            let piece_id = pop_ls1b!(piece_ids) as usize;
+            let mut bb = bitboards[piece_id];
+
+            while bb != 0 {
+                let sq = pop_ls1b!(bb) as usize;
+                pair.add_piece(buckets, piece_id, sq, net);
+            }
+        }
+
+        pair
+    }
+
+    fn assert_input_cache_consistent(
+        nnue: &LazyNnue<1536, 8>,
+        net: &Network<1536, 8>,
+        context: &str,
+    ) {
+        for (slot, entry) in nnue.input_cache.iter().enumerate() {
+            if entry.bitboards == [0; 16] {
+                continue;
+            }
+
+            let w_king = entry.bitboards[PieceIndex::WhiteKing as usize].trailing_zeros() as usize;
+            let b_king = entry.bitboards[PieceIndex::BlackKing as usize].trailing_zeros() as usize;
+            let buckets = InputBuckets(KING_BUCKETS_LUT[0][w_king] | KING_BUCKETS_LUT[1][b_king]);
+
+            let sides: Vec<usize> = (0..2)
+                .filter(|&side| LazyNnue::<1536, 8>::input_cache_slot(buckets, side) == slot)
+                .collect();
+            assert_eq!(
+                sides.len(),
+                1,
+                "{context}: cache slot {slot} is not the slot of its stored board's frame"
+            );
+
+            assert!(
+                entry.acc == pair_in_frame(buckets, &entry.bitboards, net).accs[sides[0]],
+                "{context}: cache slot {slot} (side {}) does not match its stored board",
+                sides[0]
+            );
+        }
+    }
+
+    #[test]
+    fn input_cache_slots_map_frames_one_to_one() {
+        if NUM_INPUT_BUCKETS == 1 {
+            return;
+        }
+
+        let nnue = LazyNnue::<1536, 8>::heap_alloc();
+        let mut frame_of_slot = vec![None; nnue.input_cache.len()];
+        let mut slot_of_frame = std::collections::HashMap::new();
+
+        for side in 0..2 {
+            for king_sq in 0..64 {
+                let frame = (
+                    side,
+                    reference_bucket(king_sq ^ (56 * side)),
+                    king_sq % 8 > 3,
+                );
+
+                for other_sq in [0, 27, 36, 63] {
+                    let buckets = InputBuckets(
+                        KING_BUCKETS_LUT[side][king_sq] | KING_BUCKETS_LUT[side ^ 1][other_sq],
+                    );
+                    let slot = LazyNnue::<1536, 8>::input_cache_slot(buckets, side);
+
+                    assert!(
+                        slot < frame_of_slot.len(),
+                        "side {side} king {king_sq}: slot {slot} out of bounds"
+                    );
+                    assert_eq!(
+                        *frame_of_slot[slot].get_or_insert(frame),
+                        frame,
+                        "slot {slot} is shared by two frames"
+                    );
+                    assert_eq!(
+                        *slot_of_frame.entry(frame).or_insert(slot),
+                        slot,
+                        "frame {frame:?} maps to two slots"
+                    );
+                }
+            }
+        }
+
+        assert_eq!(slot_of_frame.len(), 2 * 2 * NUM_INPUT_BUCKETS);
+    }
+
     #[test]
     fn king_bucket_translation_matches_reference() {
         let feats: Vec<u32> = [0, 1, 7, 8, 63, 64, 100, 191, 383, 384, 500, 700, 767]
@@ -1487,10 +1610,8 @@ mod tests {
                     InputBuckets::from_board(&board),
                     InputBuckets::from_board(&after),
                 ] {
-                    let mut before_acc = AccumulatorPair::<1536, 8>::new();
-                    before_acc.load_avx512(buckets, &board, &net);
-                    let mut after_acc = AccumulatorPair::<1536, 8>::new();
-                    after_acc.load_avx512(buckets, &after, &net);
+                    let before_acc = pair_in_frame(buckets, board.bitboards(), &net);
+                    let after_acc = pair_in_frame(buckets, after.bitboards(), &net);
 
                     let mut made = AccumulatorPair::<1536, 8>::new();
                     made.apply_from_noinline(
@@ -1584,6 +1705,8 @@ mod tests {
                 ),
                 "{moves:?}: eval mismatch"
             );
+
+            assert_input_cache_consistent(&nnue, &net, &format!("{moves:?}"));
         }
     }
 
@@ -1614,8 +1737,20 @@ mod tests {
             let mut stack: Vec<(ChessGame, bool)> = Vec::new();
             let mut evals = 0usize;
             let mut evals_off_root = 0usize;
+            let mut reroots = 0usize;
 
             for step in 0..STEPS {
+                if rng.random::<f64>() < 0.002 {
+                    for &(_, was_null) in stack.iter() {
+                        if !was_null {
+                            nnue.rollback_move();
+                        }
+                    }
+                    stack.clear();
+                    nnue.load(&board, &net);
+                    reroots += 1;
+                }
+
                 let mut legal: Vec<(ChessGame, NnueUpdate)> = Vec::new();
                 let mut list = [0u16; 256];
                 let count = board.gen_moves_avx512::<false, u16>(&mut list);
@@ -1686,11 +1821,21 @@ mod tests {
                             stack.len()
                         );
                     }
+
+                    if evals % 16 == 0 {
+                        assert_input_cache_consistent(
+                            &nnue,
+                            &net,
+                            &format!("fen {fen} step {step}"),
+                        );
+                    }
                 }
             }
 
+            assert_input_cache_consistent(&nnue, &net, &format!("fen {fen} end"));
+
             println!(
-                "fen {fen}: evaluations {evals}, evaluations with bucket state != root {evals_off_root}"
+                "fen {fen}: evaluations {evals}, evaluations with bucket state != root {evals_off_root}, re-roots {reroots}"
             );
         }
     }

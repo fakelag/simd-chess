@@ -24,9 +24,24 @@ macro_rules! pop_ls1b {
             break;
         }
 
+        // @todo - $bitboard &= $bitboard - 1 to compile into blsr
         $bitboard ^= 1 << ls1b_index;
 
         ls1b_index
+    }};
+}
+
+#[macro_export]
+macro_rules! mask_intersects_1bit {
+    ($mask1:expr, $mask2:expr, $bit_index: expr) => {{
+        let result = ($mask1 & $mask2) >> $bit_index;
+
+        debug_assert!((result == 0 || result == 1), "Invalid result: {}", result);
+        unsafe {
+            std::hint::assert_unchecked(result < 2);
+        }
+
+        result
     }};
 }
 
