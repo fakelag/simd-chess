@@ -877,8 +877,9 @@ where
             (&raw mut (*ptr).applied_accumulators).write([0; LAZY_NNUE_MAX_PLY]);
             (&raw mut (*ptr).applied_len).write(0);
             (&raw mut (*ptr).input_buckets).write([InputBuckets::NONE; LAZY_NNUE_MAX_PLY + 1]);
-            (&raw mut (*ptr).input_cache)
-                .write(Box::new([AccumulatorCache::new(); INPUT_CACHE_SLOTS]));
+            // Safety: AccumulatorCache only holds integer arrays, so all-zero bytes are a valid
+            // value, equal to AccumulatorCache::new().
+            (&raw mut (*ptr).input_cache).write(Box::new_zeroed().assume_init());
             (&raw mut (*ptr).add_buffer).write([std::ptr::null(); 2 * LAZY_NNUE_MAX_PLY]);
             (&raw mut (*ptr).sub_buffer).write([std::ptr::null(); 2 * LAZY_NNUE_MAX_PLY]);
 
@@ -1288,7 +1289,7 @@ where
         }
 
         // Safety: the first add_count and sub_count row pointers were written above. dst is
-        // acc[ply] and the closure stores onto this entrys acc (64-byte aligned [i16; HS] arrays
+        // acc[ply] and the closure stores onto this entry's acc (64-byte aligned [i16; HS] arrays
         // that are disjoint from each other). src is the bias or that same acc.
         unsafe {
             // Safety: ply < LAZY_NNUE_MAX_PLY == accumulators.len().
@@ -1707,6 +1708,88 @@ mod tests {
             );
 
             assert_input_cache_consistent(&nnue, &net, &format!("{moves:?}"));
+        }
+    }
+
+    #[test]
+    fn refresh_reads_input_cache_only_below_piece_count() {
+        if NUM_INPUT_BUCKETS == 1 {
+            return;
+        }
+
+        let net = synthetic_net();
+        let tables = Tables::new();
+
+        let mut board = ChessGame::new();
+        board
+            .load_fen("8/pppp4/3k4/8/8/3K4/PPPP4/8 w - - 0 1", &tables)
+            .unwrap();
+
+        let current = *board.bitboards();
+        let piece_count: u32 = current.iter().map(|bb| bb.count_ones()).sum();
+        let buckets = InputBuckets::from_board(&board);
+        let fresh = pair_in_frame(buckets, &current, &net);
+
+        let mut adds_and_subs = current;
+        adds_and_subs[PieceIndex::WhitePawn as usize] ^= (1 << 8) | (1 << 24);
+        adds_and_subs[PieceIndex::BlackKnight as usize] |= 1 << 39;
+
+        let mut king_only = [0; 16];
+        king_only[PieceIndex::WhiteKing as usize] = current[PieceIndex::WhiteKing as usize];
+
+        let mut crowded = current;
+        crowded[PieceIndex::BlackPawn as usize] |= 0x0000_00FF_FF00_0000;
+
+        let cases = [
+            ("zero diff", current, true),
+            ("adds and subs", adds_and_subs, true),
+            ("diff n - 1", king_only, true),
+            ("empty entry, diff n", [0; 16], false),
+            ("diff > n", crowded, false),
+        ];
+
+        for side in 0..2 {
+            let slot = LazyNnue::<1536, 8>::input_cache_slot(buckets, side);
+            let offset: [i16; 1536] = std::array::from_fn(|i| (i % 7) as i16 + 1 + 8 * side as i16);
+
+            for (name, entry_board, reads_cache) in cases {
+                let diff: u32 = entry_board
+                    .iter()
+                    .zip(&current)
+                    .map(|(a, b)| (a ^ b).count_ones())
+                    .sum();
+                assert_eq!(diff < piece_count, reads_cache, "{name}: premise");
+
+                let mut nnue = LazyNnue::<1536, 8>::heap_alloc();
+                let entry = &mut nnue.input_cache[slot];
+                entry.bitboards = entry_board;
+                entry.acc = pair_in_frame(buckets, &entry_board, &net).accs[side];
+                for (v, o) in entry.acc.vals.iter_mut().zip(&offset) {
+                    *v = v.wrapping_add(*o);
+                }
+
+                nnue.refresh_accumulator_cached(1, buckets, &board, side == 1, &net);
+
+                let mut expected = fresh.accs[side];
+                if reads_cache {
+                    for (v, o) in expected.vals.iter_mut().zip(&offset) {
+                        *v = v.wrapping_add(*o);
+                    }
+                }
+
+                assert!(
+                    nnue.accumulators[1].accs[side] == expected,
+                    "side {side}, {name}: refreshed accumulator"
+                );
+                assert!(
+                    nnue.input_cache[slot].acc == expected,
+                    "side {side}, {name}: entry accumulator"
+                );
+                assert_eq!(
+                    nnue.input_cache[slot].bitboards, current,
+                    "side {side}, {name}: entry board"
+                );
+            }
         }
     }
 
