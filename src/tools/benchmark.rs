@@ -3,6 +3,7 @@ use crate::{
         search::{EngineForm, SearchStrategy, repetition, search, timeman, transposition},
         tables,
     },
+    nnue::nnue::{self, refresh_profile},
     util,
 };
 
@@ -80,6 +81,7 @@ pub fn benchmark(tt_size_mb: usize) {
         println!("Benchmarking {} at depth {}", name, depth);
 
         let _ = bench();
+        refresh_profile::take();
 
         for _ in 0..ITERATIONS {
             let result = bench();
@@ -88,6 +90,23 @@ pub fn benchmark(tt_size_mb: usize) {
             total_cycles += result.0;
             nodes = result.1;
             pv = result.2;
+        }
+
+        if nnue::REFRESH_PROFILE {
+            let s = refresh_profile::take();
+            let scalars = s[..refresh_profile::SCALARS]
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("prof {name} {total_cycles} {scalars}");
+            for pc in 0..=32 {
+                let calls = s[refresh_profile::PC_REFRESHES + pc];
+                if calls > 0 {
+                    let ticks = s[refresh_profile::PC_TICKS + pc];
+                    println!("profpc {name} {pc} {calls} {ticks}");
+                }
+            }
         }
 
         (
