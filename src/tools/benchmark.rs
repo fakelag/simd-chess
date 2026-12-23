@@ -35,6 +35,16 @@ pub fn benchmark(tt_size_mb: usize) {
             "8/3PPP2/4K3/8/P2qN3/3k4/3N4/1q6 w - - 0 1",
             14,
         ),
+        (
+            "castled_mg",
+            "r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 0 9",
+            16,
+        ),
+        (
+            "minor_eg",
+            "8/pp3k2/2n1p1p1/3p1p1p/3P1P1P/2PBK1P1/PP6/8 w - - 0 1",
+            19,
+        ),
     ]
     .into_iter()
     .map(|(name, test_fen, depth)| {
