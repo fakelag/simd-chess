@@ -71,53 +71,6 @@ const INPUT_CACHE_SLOTS: usize = if NUM_INPUT_BUCKETS > 1 {
     0
 };
 
-// rdtsc phase profile of bucket refreshes, printed by the benchmark. Compiles to nothing when off.
-pub const REFRESH_PROFILE: bool = false;
-
-pub mod refresh_profile {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    pub const REFRESHES: usize = 0;
-    pub const CACHED_CALLS: usize = 1;
-    pub const CACHED_ROWS: usize = 2;
-    pub const FULL_REBUILDS: usize = 3;
-    pub const CATCH_UPS: usize = 4;
-    pub const CATCH_UP_ROWS: usize = 5;
-    pub const TICKS_GATHER: usize = 6;
-    pub const TICKS_KERNEL: usize = 7;
-    pub const TICKS_CHANGED: usize = 8;
-    pub const TICKS_OTHER: usize = 9;
-    pub const TICKS_FILL_EVAL: usize = 10;
-    pub const SCALARS: usize = 11;
-    // Per board piece count 0..=32: refreshes, then their total ticks
-    pub const PC_REFRESHES: usize = SCALARS;
-    pub const PC_TICKS: usize = SCALARS + 33;
-    pub const LEN: usize = SCALARS + 66;
-
-    pub static STATS: [AtomicU64; LEN] = [const { AtomicU64::new(0) }; LEN];
-
-    #[inline(always)]
-    pub fn add(i: usize, v: u64) {
-        if super::REFRESH_PROFILE {
-            STATS[i].store(STATS[i].load(Relaxed) + v, Relaxed);
-        }
-    }
-
-    // rdtscp waits for older instructions, so each phase gets its own tail
-    #[inline(always)]
-    pub fn now() -> u64 {
-        if super::REFRESH_PROFILE {
-            unsafe { core::arch::x86_64::__rdtscp(&mut 0) }
-        } else {
-            0
-        }
-    }
-
-    pub fn take() -> [u64; LEN] {
-        STATS.each_ref().map(|s| s.swap(0, Relaxed))
-    }
-}
-
 const KING_BUCKETS_LUT: [[u64; 64]; 2] = const {
     let mut lut = [[0; 64]; 2];
     let mut sq = 0;
@@ -1118,8 +1071,6 @@ where
         output_bucket: u8,
         net: &Network<HS, OB>,
     ) -> i16 {
-        let t_start = refresh_profile::now();
-
         debug_assert!(start < ply && ply < LAZY_NNUE_MAX_PLY);
         // Safety: evaluate refreshes only when ply > start, and it clamps ply below
         // LAZY_NNUE_MAX_PLY.
@@ -1138,8 +1089,7 @@ where
         let b_reload = bucket_diff & (W_INPUT_BUCKET_MASK >> 16) != 0;
         debug_assert!(w_reload || b_reload);
 
-        let piece_count = self.refresh_accumulator_cached(ply, ply_buckets, board, b_reload, net);
-        let t_changed = refresh_profile::now();
+        self.refresh_accumulator_cached(ply, ply_buckets, board, b_reload, net);
 
         if w_reload == b_reload {
             self.refresh_accumulator_cached(ply, ply_buckets, board, false, net);
@@ -1199,12 +1149,6 @@ where
                 }
             }
 
-            if REFRESH_PROFILE {
-                use refresh_profile::*;
-                add(CATCH_UPS, 1);
-                add(CATCH_UP_ROWS, (add_count + sub_count) as u64);
-            }
-
             debug_assert!(add_count <= self.add_buffer.len() && sub_count <= self.sub_buffer.len());
             // Safety: start < ply < accumulators.len(), so dst and src are distinct align(64)
             // accumulators, disjoint from the net's rows. The buffer slices were bounded above.
@@ -1221,8 +1165,6 @@ where
                 );
             }
         }
-
-        let t_other = refresh_profile::now();
 
         // Walk and construct acc back until the bucket change move
 
@@ -1278,21 +1220,7 @@ where
         let stm = &pair.accs[b_move as usize];
         let ntm = &pair.accs[!b_move as usize];
 
-        let output = net.evaluate(stm, ntm, output_bucket);
-
-        if REFRESH_PROFILE {
-            use refresh_profile::*;
-            let t_end = now();
-            let pc = (piece_count as usize).min(32);
-            add(REFRESHES, 1);
-            add(TICKS_CHANGED, t_changed - t_start);
-            add(TICKS_OTHER, t_other - t_changed);
-            add(TICKS_FILL_EVAL, t_end - t_other);
-            add(PC_REFRESHES + pc, 1);
-            add(PC_TICKS + pc, t_end - t_start);
-        }
-
-        output
+        net.evaluate(stm, ntm, output_bucket)
     }
 
     fn refresh_accumulator_cached(
@@ -1302,9 +1230,7 @@ where
         board: &chess_v2::ChessGame,
         b_reload: bool,
         net: &Network<HS, OB>,
-    ) -> u32 {
-        let t_start = refresh_profile::now();
-
+    ) {
         let (bucket_flip, bucket_offset) = buckets.flip_and_offset(b_reload as usize);
 
         // Safety: input_cache_slot is < INPUT_CACHE_SLOTS.
@@ -1318,7 +1244,7 @@ where
 
         let cache_acc = input_cache.acc.vals.as_mut_ptr();
 
-        let (base_weights, add_count, sub_count, use_cache, piece_count) = unsafe {
+        let (base_weights, add_count, sub_count) = unsafe {
             let const_square_indices_x64 = _mm512_setr_epi64(
                 0x0706050403020100,
                 0x0F0E0D0C0B0A0908,
@@ -1450,7 +1376,7 @@ where
             let add_count = add_mask.count_ones() as usize;
             let sub_count = sub_mask.count_ones() as usize;
 
-            (base_weights, add_count, sub_count, use_cache, piece_count)
+            (base_weights, add_count, sub_count)
         };
 
         // Safety: the first add_count and sub_count row pointers were written above. dst is
@@ -1463,26 +1389,13 @@ where
             let adds = std::slice::from_raw_parts(add_buf.0.as_ptr().cast(), add_count);
             let subs = std::slice::from_raw_parts(sub_buf.0.as_ptr().cast(), sub_count);
 
-            let t_kernel = refresh_profile::now();
-
             // input_cache.bitboards = *board.bitboards();
             input_cache.board = *board.spt();
 
             accumulate_rows::<HS, _>(dst, base_weights, adds, subs, |vec, block_offset| {
                 _mm512_store_si512(cache_acc.add(block_offset) as *mut _, vec);
             });
-
-            if REFRESH_PROFILE {
-                use refresh_profile::*;
-                add(TICKS_GATHER, t_kernel - t_start);
-                add(TICKS_KERNEL, now() - t_kernel);
-                add(CACHED_CALLS, 1);
-                add(CACHED_ROWS, (add_count + sub_count) as u64);
-                add(FULL_REBUILDS, !use_cache as u64);
-            }
         }
-
-        piece_count
     }
 
     #[inline(always)]
