@@ -82,6 +82,8 @@ pub enum PieceIndex {
     PieceIndexMax = 16,
 }
 
+pub const PIECE_BITMASK: u16 = 0b111111001111110;
+
 impl From<usize> for PieceIndex {
     fn from(value: usize) -> Self {
         match value {
@@ -1201,6 +1203,19 @@ impl ChessGame {
         unsafe { *self.spt.get_unchecked(sq_index as usize) as usize }
     }
 
+    #[inline(always)]
+    pub fn king_sq(&self, b_move: bool) -> u8 {
+        let stm_offset = (b_move as usize) << 3;
+        let king_index = PieceIndex::WhiteKing as usize + stm_offset;
+        let king_sq = self.board.bitboards[king_index].trailing_zeros() as u8;
+
+        debug_assert!(king_sq < 64);
+        // Safety: only called on positions reached by a legal move, which have both kings.
+        unsafe { std::hint::assert_unchecked(king_sq < 64) };
+
+        king_sq
+    }
+
     /// Makes a move on the board. If it returns true, the move was made, otherwise it was not and
     /// no state was changed.
     ///
@@ -1645,7 +1660,7 @@ impl ChessGame {
                 );
 
                 if let Some(nnue) = nnue.as_mut() {
-                    nnue.make_move(nnue_update.unwrap());
+                    nnue.make_move(nnue_update.unwrap(), &self);
                 }
                 let nodes = self.perft(depth - 1, tables, None, nnue.as_mut().map(|n| &mut **n));
                 node_count += nodes;
@@ -2992,7 +3007,7 @@ mod tests {
                     let mv = self.board.fix_move(util::create_move(&move_str));
                     let nnue_update = unsafe { self.board.make_move_nnue(mv, &self.tables) };
                     assert!(nnue_update.is_some());
-                    self.nnue.make_move(nnue_update.unwrap());
+                    self.nnue.make_move(nnue_update.unwrap(), &self.board);
 
                     self.moves.push(move_str.clone());
 

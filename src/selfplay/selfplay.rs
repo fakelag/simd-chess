@@ -401,7 +401,7 @@ impl<'a> SelfplayEngine<'a> {
     fn make_move(&mut self, mv: u16) -> anyhow::Result<(GameState, u32)> {
         let mut board = self.search.get_board_mut().clone();
 
-        if unsafe { board.make_move_nnue(mv, self.tables) }.is_none() {
+        if unsafe { !board.make_move(mv, self.tables) } {
             return Err(anyhow::anyhow!(
                 "[Thread {}]: Failed to make move during annotated selfplay, fen=\"{}\": {}",
                 self.thread_id,

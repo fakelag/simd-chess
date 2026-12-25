@@ -37,7 +37,7 @@ const LMP_MAX_DEPTH: u8 = 8;
 
 macro_rules! net_path {
     () => {
-        "../../../nnue/v2-55M-1536-wdl45.bin"
+        "../../../nnue/v2-55M-1536-wdl45-kb8v1.bin"
     };
 }
 
@@ -983,7 +983,7 @@ impl<'a, const F: EngineForm> Search<'a, F> {
                 None => continue,
             };
 
-            self.nnue.make_move(nnue_update);
+            self.nnue.make_move(nnue_update, &self.chess);
 
             self.move_stack[ply] = (
                 util::compress_piece_index_nonzero(src_piece as usize) as u8,
@@ -1406,7 +1406,7 @@ impl<'a, const F: EngineForm> Search<'a, F> {
 
             num_legal_moves += 1;
 
-            self.nnue.make_move(nnue_update);
+            self.nnue.make_move(nnue_update, &self.chess);
 
             self.ply += 1;
 
@@ -1642,7 +1642,7 @@ impl<'a, const F: EngineForm> Search<'a, F> {
 
         let score = if EVAL_NNUE {
             self.nnue
-                .evaluate(NETWORK, self.chess.b_move(), self.output_bucket()) as Eval
+                .evaluate(NETWORK, &self.chess, self.output_bucket()) as Eval
         } else {
             self.eval_hc()
         };
